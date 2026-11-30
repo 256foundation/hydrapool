@@ -42,6 +42,7 @@ use tracing::{error, info, trace};
 use crate::signal::{ShutdownReason, setup_signal_handler};
 
 mod background_tasks;
+mod legacy_store_migration;
 mod signal;
 
 /// Interval in seconds to poll for new block templates since the last zmq event signal
@@ -109,6 +110,12 @@ async fn main() -> ExitCode {
     let sig_handle = setup_signal_handler(exit_sender.clone());
 
     let genesis = ShareBlock::build_genesis_for_network(config.stratum.chain).unwrap();
+    // Stores from Hydrapool 2.6.0 and earlier need a fix-up before
+    // p2poolv2's own migrations can run on them.
+    if let Err(e) = legacy_store_migration::migrate_legacy_outputs(&config.store.path) {
+        error!("Failed to migrate store at {}: {e}", config.store.path);
+        return ExitCode::FAILURE;
+    }
     let store = Arc::new(Store::new(config.store.path.clone(), false).unwrap());
 
     // Create StoreWriter for serialized database writes (runs on dedicated blocking thread)

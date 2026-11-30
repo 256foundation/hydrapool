@@ -37,6 +37,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 bitcoin = { version = "0.32.5", features = ["serde", "rand"] }
 tokio = { version = "1.0", features = ["full"] }
+# Must stay on the same version as p2poolv2_lib's rocksdb, so both use one
+# build. Only used by legacy_store_migration.
+rocksdb = { version = "0.25.0", features = ["multi-threaded-cf"] }
 p2poolv2_lib = { git = "https://github.com/p2poolv2/p2poolv2", package = "p2poolv2_lib", tag = "v0.19.1", features = ["hydrapool-pplns-accounting"] }
 p2poolv2_cli = { git = "https://github.com/p2poolv2/p2poolv2", package = "p2poolv2_cli", tag = "v0.19.1" }
 p2poolv2_api = { git = "https://github.com/p2poolv2/p2poolv2", package = "p2poolv2_api", tag = "v0.19.1" }
@@ -46,6 +49,9 @@ bitcoindrpc = { git = "https://github.com/p2poolv2/p2poolv2", package = "bitcoin
 # p2poolv2_cli = { path = "../p2poolv2/p2poolv2_cli/" }
 # p2poolv2_api = { path = "../p2poolv2/p2poolv2_api/" }
 # bitcoindrpc = { path = "../p2poolv2/bitcoindrpc/" }
+
+[dev-dependencies]
+tempfile = "3"
 
 [[bin]]
 name = "hydrapool"
