@@ -5,7 +5,6 @@
 [store]
 # Database path - leave as-is for Docker
 path = "/var/lib/hydrapool/store.db"
-background_task_frequency_hours = 24
 pplns_ttl_days = 7
 
 [stratum]

@@ -16,7 +16,8 @@
 
 use clap::Parser;
 use p2poolv2_api::start_api_server;
-use p2poolv2_lib::accounting::payout::sharechain_pplns::Payout;
+use p2poolv2_lib::accounting::payout::build_payout_for_mode;
+use p2poolv2_lib::accounting::payout::simple_pplns::share_worker::PplnsShareWorker;
 use p2poolv2_lib::accounting::stats::metrics;
 use p2poolv2_lib::config::Config;
 use p2poolv2_lib::logging::setup_logging;
@@ -49,6 +50,9 @@ const GBT_POLL_INTERVAL: u64 = 10; // seconds
 /// Maximum number of pending shares from all clients connected to stratum server
 const STRATUM_SHARES_BUFFER_SIZE: usize = 1000;
 
+/// Maximum number of accepted shares queued for the PPLNS share worker
+const PPLNS_SHARES_BUFFER_SIZE: usize = 1000;
+
 /// 100% donation in bips, skip address validation
 const FULL_DONATION_BIPS: u16 = 10_000;
 
@@ -58,6 +62,11 @@ const FULL_DONATION_BIPS: u16 = 10_000;
 /// space is available. We want to avoid this blocking for up to 1000
 /// notifications from new clients.
 const NOTIFY_CHANNEL_CAPACITY: usize = 1000;
+
+/// How often the background task prunes expired PPLNS shares.
+/// Previously read from `store.background_task_frequency_hours`, which
+/// p2poolv2 removed from its StoreConfig in v0.16.
+const BACKGROUND_TASK_FREQUENCY_HOURS: u64 = 24;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
@@ -93,13 +102,13 @@ async fn main() -> ExitCode {
         }
     };
 
-    info!("Running on {} network", &config.stratum.network);
+    info!("Running on {} network", &config.stratum.network());
 
     let exit_sender = tokio::sync::watch::Sender::new(ShutdownReason::None);
 
     let sig_handle = setup_signal_handler(exit_sender.clone());
 
-    let genesis = ShareBlock::build_genesis_for_network(config.stratum.network).unwrap();
+    let genesis = ShareBlock::build_genesis_for_network(config.stratum.chain).unwrap();
     let store = Arc::new(Store::new(config.store.path.clone(), false).unwrap());
 
     // Create StoreWriter for serialized database writes (runs on dedicated blocking thread)
@@ -122,11 +131,11 @@ async fn main() -> ExitCode {
 
     // Create StoreHandle and ChainStoreHandle for new components
     let store_handle = StoreHandle::new(store.clone(), write_tx);
-    let chain_store_handle = ChainStoreHandle::new(store_handle, config.stratum.network);
+    let chain_store_handle = ChainStoreHandle::new(store_handle, config.stratum.network());
 
     // Initialise chain with genesis (async)
     if let Err(e) = chain_store_handle
-        .init_or_setup_genesis(genesis.clone())
+        .init_for_mode(genesis.clone(), config.stratum.mode)
         .await
     {
         error!("Failed to initialise chain: {e}");
@@ -145,15 +154,14 @@ async fn main() -> ExitCode {
 
     background_tasks::start_background_tasks(
         store.clone(),
-        Duration::from_secs(
-            config.store.background_task_frequency_hours * background_tasks::SECONDS_PER_HOUR,
-        ),
+        Duration::from_secs(BACKGROUND_TASK_FREQUENCY_HOURS * background_tasks::SECONDS_PER_HOUR),
         Duration::from_secs(config.store.pplns_ttl_days * background_tasks::SECONDS_PER_DAY),
         exit_sender.clone(),
         exit_sender.subscribe(),
     );
 
     let stratum_config = config.stratum.clone().parse().unwrap();
+    let network = stratum_config.network();
     let bitcoinrpc_config = config.bitcoinrpc.clone();
 
     let (stratum_shutdown_tx, stratum_shutdown_rx) = tokio::sync::oneshot::channel();
@@ -178,7 +186,7 @@ async fn main() -> ExitCode {
             bitcoinrpc_config_cloned,
             notify_tx_for_gbt,
             GBT_POLL_INTERVAL,
-            stratum_config.network,
+            network,
             zmq_trigger_rx,
         )
         .await
@@ -201,8 +209,7 @@ async fn main() -> ExitCode {
         PoolDifficulty::build(&chain_store_handle).expect("Failed to build pool difficulty");
 
     let cloned_stratum_config = stratum_config.clone();
-    let payout = Payout::new(cloned_stratum_config.network);
-    let shared_pplns_window = payout.shared_pplns_window();
+    let (payout, shared_pplns_window) = build_payout_for_mode(stratum_config.mode, network);
     let exit_sender_notify = exit_sender.clone();
     let exit_receiver_notify = exit_sender.subscribe();
     tokio::spawn(async move {
@@ -212,7 +219,7 @@ async fn main() -> ExitCode {
             template_tx,
             chain_store_handle_for_notify,
             &cloned_stratum_config,
-            Box::new(payout),
+            payout,
             pool_difficulty_for_notify,
         )
         .await;
@@ -224,6 +231,22 @@ async fn main() -> ExitCode {
 
     let (emissions_tx, emissions_rx) =
         tokio::sync::mpsc::channel::<Emission>(STRATUM_SHARES_BUFFER_SIZE);
+
+    // In hydrapool mode accepted shares are stored by a dedicated PPLNS
+    // share worker, so a stratum connection only enqueues a share and
+    // returns to the miner. The worker stops once the stratum server drops
+    // its senders on shutdown.
+    let (pplns_shares_tx, pplns_shares_rx) = tokio::sync::mpsc::channel(PPLNS_SHARES_BUFFER_SIZE);
+    let pplns_share_worker = PplnsShareWorker::new(pplns_shares_rx, chain_store_handle.clone());
+    let exit_sender_pplns = exit_sender.clone();
+    let exit_receiver_pplns = exit_sender.subscribe();
+    tokio::spawn(async move {
+        pplns_share_worker.run().await;
+        if *exit_receiver_pplns.borrow() == ShutdownReason::None {
+            error!("PPLNS share worker stopped unexpectedly");
+            let _ = exit_sender_pplns.send(ShutdownReason::Error);
+        }
+    });
 
     let metrics_handle = match metrics::start_metrics(config.logging.stats_dir.clone()).await {
         Ok(handle) => handle,
@@ -246,6 +269,7 @@ async fn main() -> ExitCode {
             .shutdown_rx(stratum_shutdown_rx)
             .connections_handle(connections_handle.clone())
             .emissions_tx(emissions_tx)
+            .pplns_shares_tx(pplns_shares_tx)
             .hostname(stratum_config.hostname)
             .port(stratum_config.port)
             .start_difficulty(stratum_config.start_difficulty)
@@ -255,11 +279,12 @@ async fn main() -> ExitCode {
             .validate_addresses(Some(
                 stratum_config.donation.unwrap_or_default() != FULL_DONATION_BIPS,
             ))
-            .network(stratum_config.network)
+            .network(network)
             .version_mask(stratum_config.version_mask)
             .max_connections(stratum_config.max_connections)
             .chain_store_handle(chain_store_handle_for_stratum)
             .wait_for_chain_sync(stratum_config.wait_for_chain_sync)
+            .mode(stratum_config.mode)
             .build()
             .await
             .unwrap();
@@ -267,7 +292,6 @@ async fn main() -> ExitCode {
         let result = stratum_server
             .start(
                 None,
-                notify_tx,
                 tracker_handle_cloned,
                 bitcoinrpc_config,
                 metrics_cloned,
@@ -281,7 +305,7 @@ async fn main() -> ExitCode {
         info!("Stratum server stopped");
     });
 
-    let (monitoring_event_sender, _monitoring_event_receiver) =
+    let monitoring_event_sender =
         p2poolv2_lib::monitoring_events::create_monitoring_event_channel();
 
     let (node_handle, stopping_rx) = match NodeHandle::new(
@@ -311,7 +335,7 @@ async fn main() -> ExitCode {
         tracker_handle,
         node_handle.clone(),
         monitoring_event_sender,
-        stratum_config.network,
+        stratum_config.chain,
         stratum_config.pool_signature,
     )
     .await
