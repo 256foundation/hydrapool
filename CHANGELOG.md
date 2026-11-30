@@ -7,13 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [2.5.9] - 2026-06-1222
+## [2.7.0] - 2026-11-30
+
+### Upgrade notes
+
+- Back up your store directory before upgrading. It is migrated on the
+  first start and cannot be read by Hydrapool 2.6.0 or earlier afterwards.
+- Make sure `mode = "hydrapool"` is set in the `[stratum]` section of your
+  config. Without it the pool runs in P2Poolv2 share chain mode. The
+  example configs have set it since 2.5.9.
+- `background_task_frequency_hours` in `[store]` is no longer used and can
+  be removed. Old PPLNS shares are now pruned every 24 hours.
+- On the first start, a warning that the store was built on another share
+  chain genesis is expected. Hydrapool keeps no share chain, so it switches
+  to the new genesis and keeps your users and PPLNS shares.
+
+### Changed
+
+- Update p2poolv2 libraries to v0.19.1
+- Store accepted shares through a dedicated PPLNS share worker, so stratum
+  connections no longer wait on database writes
+- Calculate payouts with the simple PPLNS payout used by p2poolv2's
+  hydrapool mode
+- The coinbase now carries two zero-value `OP_RETURN` outputs from
+  p2poolv2: a padding output and a share commitment hash
+
+### Fixed
+
+- Migrate stores written by Hydrapool 2.6.0 and earlier, which failed to
+  open with p2poolv2 v0.19.1 (`UnexpectedEof` during the schema version 2
+  migration)
+
+## [2.6.0] - 2026-06-12
 
 ### Fixed
 
 - Stop waiting for chain sync in hydrapool mode
 
-## [2.5.9] - 2026-06-1222
+## [2.5.9] - 2026-06-12
 
 ### Fixed
 
@@ -272,8 +303,10 @@ Bad tag. Ignore.
 
 - Add debian package workflow using cargo-deb
 
-[unreleased]: https://github.com/256-foundation/hydrapool/compare/v2.5.1...HEAD
-[2.5.0]: https://github.com/256-foundation/hydrapool/compare/v2.5.8...v2.5.9
+[unreleased]: https://github.com/256-foundation/hydrapool/compare/v2.7.0...HEAD
+[2.7.0]: https://github.com/256-foundation/hydrapool/compare/v2.6.0...v2.7.0
+[2.6.0]: https://github.com/256-foundation/hydrapool/compare/v2.5.9...v2.6.0
+[2.5.9]: https://github.com/256-foundation/hydrapool/compare/v2.5.8...v2.5.9
 [2.5.1]: https://github.com/256-foundation/hydrapool/compare/v2.5.0...v2.5.1
 [2.5.0]: https://github.com/256-foundation/hydrapool/compare/v2.4.0...v2.5.0
 [2.4.0]: https://github.com/256-foundation/hydrapool/compare/v2.3.0...v2.4.0
